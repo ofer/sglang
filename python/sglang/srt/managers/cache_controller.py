@@ -16,6 +16,7 @@ limitations under the License.
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from queue import Empty, Full, Queue
 from typing import TYPE_CHECKING, List, NamedTuple, Optional
 
@@ -125,8 +126,10 @@ class CacheOperation:
         if len(ops) == 1:
             return ops[0]
 
-        host_indices = torch.cat([op.host_indices for op in ops])
-        device_indices = torch.cat([op.device_indices for op in ops])
+        host_device = ops[0].host_indices.device
+        device_device = ops[0].device_indices.device
+        host_indices = torch.cat([op.host_indices.to(host_device) for op in ops])
+        device_indices = torch.cat([op.device_indices.to(device_device) for op in ops])
         node_ids = []
         priority = min(op.priority for op in ops)
         for op in ops:
@@ -143,6 +146,15 @@ class HiCacheAck(NamedTuple):
     start_event: device_module.Event
     finish_event: device_module.Event
     node_ids: List[int]
+
+
+@dataclass
+class PrefixPageRange:
+    start_page: int
+    page_count: int
+    loaded: bool
+    host_indices: Optional[torch.Tensor] = None
+    hash_values: Optional[List[str]] = None
 
 
 class TransferBuffer:
@@ -223,6 +235,12 @@ class PrefetchOperation(StorageOperation):
         self._lock = threading.Lock()
         self._terminated_flag = False
         self.start_time = time.monotonic()
+        self.exists_mask: List[bool] = []
+        self.completed_mask: List[bool] = []
+        self.materialized_ranges: List[PrefixPageRange] = []
+        self.all_hash_values: List[str] = []
+        self.materialization_done = False
+        self.use_hole_transfer = False
 
         super().__init__(host_indices, token_ids, last_hash, prefix_keys=prefix_keys)
 
@@ -231,6 +249,13 @@ class PrefetchOperation(StorageOperation):
             if self._terminated_flag:
                 return False
             self.completed_tokens += num_tokens
+            return True
+
+    def set_completed_tokens(self, num_tokens: int):
+        with self._lock:
+            if self._terminated_flag:
+                return False
+            self.completed_tokens = num_tokens
             return True
 
     def mark_terminate(self):
@@ -292,6 +317,7 @@ class HiCacheController:
         # Default storage page IO functions (may be overridden by attach).
         self.page_get_func = self._generic_page_get
         self.page_set_func = self._generic_page_set
+        self.storage_supports_page_mask = False
 
         # Dedicated stop event for storage background threads (prefetch/backup).
         # NOTE: Do NOT reuse `self.stop_event` here since it also guards core HiCache
@@ -518,16 +544,19 @@ class HiCacheController:
             # Select the get and set functions
             self.page_get_func = self._generic_page_get
             self.page_set_func = self._generic_page_set
+            self.storage_supports_page_mask = False
 
-            if (
+            use_interface_v1 = (
                 self.storage_backend_type
                 in ["hf3fs", "mooncake", "eic", "nixl", "simm"]
             ) or (
                 self.storage_backend_type == "dynamic"
                 and bool(self.storage_config.extra_config.get("interface_v1", 0))
-            ):
+            )
+            if use_interface_v1:
                 self.page_get_func = self._page_get_zero_copy
                 self.page_set_func = self._page_set_zero_copy
+                self.storage_supports_page_mask = True
 
             # Ensure stop_event is clear before starting threads.
             self.storage_stop_event.clear()
@@ -553,6 +582,7 @@ class HiCacheController:
             self.enable_storage = False
             self.page_get_func = self._generic_page_get
             self.page_set_func = self._generic_page_set
+            self.storage_supports_page_mask = False
             raise
 
     def detach_storage_backend(self):
@@ -594,6 +624,7 @@ class HiCacheController:
         self.enable_storage = False
         self.page_get_func = self._generic_page_get
         self.page_set_func = self._generic_page_set
+        self.storage_supports_page_mask = False
         # Now it's safe to clear the stop event for future re-attach.
         self.storage_stop_event.clear()
 
@@ -872,6 +903,60 @@ class HiCacheController:
         for page in pages:
             self.host_mem_release_queue.put(page)
 
+    def _build_materialized_ranges(
+        self,
+        completed_mask: List[bool],
+        hash_values: List[str],
+        host_indices: torch.Tensor,
+    ) -> List[PrefixPageRange]:
+        ranges = []
+        start_page = 0
+        while start_page < len(completed_mask):
+            loaded = completed_mask[start_page]
+            end_page = start_page + 1
+            while end_page < len(completed_mask) and completed_mask[end_page] == loaded:
+                end_page += 1
+
+            token_start = start_page * self.page_size
+            token_end = end_page * self.page_size
+            ranges.append(
+                PrefixPageRange(
+                    start_page=start_page,
+                    page_count=end_page - start_page,
+                    loaded=loaded,
+                    host_indices=(
+                        host_indices[token_start:token_end] if loaded else None
+                    ),
+                    hash_values=hash_values[start_page:end_page] if loaded else None,
+                )
+            )
+            start_page = end_page
+        return ranges
+
+    def _set_prefetch_masks(
+        self,
+        operation: PrefetchOperation,
+        exists_mask: List[bool],
+        completed_mask: List[bool],
+    ):
+        operation.exists_mask = exists_mask
+        operation.completed_mask = completed_mask
+        operation.materialized_ranges = self._build_materialized_ranges(
+            completed_mask, operation.all_hash_values, operation.host_indices
+        )
+        operation.materialization_done = True
+        operation.hash_value = [
+            hash_value
+            for hash_value, completed in zip(operation.all_hash_values, completed_mask)
+            if completed
+        ]
+        completed_pages = 0
+        for exists in completed_mask:
+            if not exists:
+                break
+            completed_pages += 1
+        operation.set_completed_tokens(completed_pages * self.page_size)
+
     def _page_get_zero_copy(
         self, operation, hash_values, host_indices, extra_info=None
     ):
@@ -911,7 +996,98 @@ class HiCacheController:
             if not operation.increment(self.page_size):
                 break  # Operation terminated by controller
 
+    def _page_get_hole_batch(
+        self,
+        batch_hashes: List[str],
+        batch_host_indices: torch.Tensor,
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> List[bool]:
+        if getattr(self, "storage_supports_page_mask", False):
+            results = self.storage_backend.batch_get_v1(
+                batch_hashes, batch_host_indices, extra_info
+            )
+            if results is None:
+                return [False] * len(batch_hashes)
+            return [bool(result) for result in results]
+
+        dummy_page_dst = [
+            self.mem_pool_host.get_dummy_flat_data_page() for _ in batch_hashes
+        ]
+        page_data = self.storage_backend.batch_get(batch_hashes, dummy_page_dst)
+        if page_data is None:
+            return [False] * len(batch_hashes)
+
+        results = []
+        for i, data_page in enumerate(page_data[: len(batch_hashes)]):
+            loaded = data_page is not None
+            results.append(loaded)
+            if loaded:
+                self.mem_pool_host.set_from_flat_data_page(
+                    batch_host_indices[i * self.page_size], data_page
+                )
+        return results
+
+    def _page_transfer_holes(self, operation: PrefetchOperation):
+        prefix_keys = operation.prefix_keys
+        completed_mask = [False] * len(operation.all_hash_values)
+
+        present_page_indices = [
+            i for i, exists in enumerate(operation.exists_mask) if exists
+        ]
+        for start in range(0, len(present_page_indices), self.storage_batch_size):
+            batch_page_indices = present_page_indices[
+                start : start + self.storage_batch_size
+            ]
+            batch_hashes = [operation.all_hash_values[i] for i in batch_page_indices]
+            if not batch_page_indices:
+                continue
+            batch_host_indices = torch.cat(
+                [
+                    operation.host_indices[
+                        i * self.page_size : (i + 1) * self.page_size
+                    ]
+                    for i in batch_page_indices
+                ]
+            )
+
+            if self.has_draft:
+                self._draft_page_get(batch_hashes, batch_host_indices)
+
+            extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
+            results = self._page_get_hole_batch(
+                batch_hashes, batch_host_indices, extra_info
+            )
+            if len(results) < len(batch_page_indices):
+                results = results + [False] * (len(batch_page_indices) - len(results))
+            elif len(results) > len(batch_page_indices):
+                results = results[: len(batch_page_indices)]
+            for page_index, loaded in zip(batch_page_indices, results):
+                completed_mask[page_index] = loaded
+                if not loaded:
+                    logger.warning(
+                        f"Prefetch operation {operation.request_id} failed to retrieve page {operation.all_hash_values[page_index]}."
+                    )
+
+            if prefix_keys and len(prefix_keys) > 0:
+                prefix_keys += batch_hashes
+
+            if operation.is_terminated():
+                break
+
+        if self.prefetch_sync_groups and len(completed_mask) > 0:
+            mask_tensor = torch.tensor(completed_mask, dtype=torch.int)
+            self._all_reduce_prefetch_groups(
+                mask_tensor, torch.distributed.ReduceOp.MIN
+            )
+            completed_mask = [bool(x) for x in mask_tensor.tolist()]
+
+        self._set_prefetch_masks(operation, operation.exists_mask, completed_mask)
+
     def _page_transfer(self, operation):
+        if getattr(operation, "use_hole_transfer", False):
+            self._page_transfer_holes(operation)
+            return
+
         # Transfer batch by batch
         prefix_keys = operation.prefix_keys
         for i in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
@@ -941,6 +1117,19 @@ class HiCacheController:
             if prefix_keys and len(prefix_keys) > 0:
                 prefix_keys += batch_hashes
 
+    def _release_unmaterialized_prefetch_pages(self, operation):
+        if getattr(operation, "use_hole_transfer", False):
+            for page_index, completed in enumerate(operation.completed_mask):
+                if not completed:
+                    start = page_index * self.page_size
+                    self.append_host_mem_release(
+                        operation.host_indices[start : start + self.page_size]
+                    )
+        else:
+            self.append_host_mem_release(
+                operation.host_indices[operation.completed_tokens :]
+            )
+
     def prefetch_io_aux_func(self):
         """
         Auxiliary function conducting IO operations for prefetching.
@@ -952,9 +1141,7 @@ class HiCacheController:
                     continue
                 self._page_transfer(operation)
                 # operation terminated by controller, release pre-allocated memory
-                self.append_host_mem_release(
-                    operation.host_indices[operation.completed_tokens :]
-                )
+                self._release_unmaterialized_prefetch_pages(operation)
             except Empty:
                 continue
 
@@ -973,8 +1160,8 @@ class HiCacheController:
         tokens_to_fetch = operation.token_ids
         prefix_keys = operation.prefix_keys.copy() if operation.prefix_keys else None
 
-        storage_query_count = 0
         hash_value = []
+        exists_mask = []
 
         for start in range(
             0, len(tokens_to_fetch), self.page_size * STORAGE_BATCH_SIZE
@@ -988,13 +1175,47 @@ class HiCacheController:
                 )
                 batch_hashes.append(last_hash)
             extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
-            hit_page_num = self.storage_backend.batch_exists(batch_hashes, extra_info)
-            hash_value.extend(batch_hashes[:hit_page_num])
-            storage_query_count += hit_page_num * self.page_size
-            if hit_page_num < len(batch_hashes):
-                break
+            batch_exists_mask = self.storage_backend.batch_exists_mask(
+                batch_hashes, extra_info
+            )
+            if len(batch_exists_mask) < len(batch_hashes):
+                batch_exists_mask = batch_exists_mask + [False] * (
+                    len(batch_hashes) - len(batch_exists_mask)
+                )
+            elif len(batch_exists_mask) > len(batch_hashes):
+                batch_exists_mask = batch_exists_mask[: len(batch_hashes)]
+            hash_value.extend(batch_hashes)
+            exists_mask.extend(batch_exists_mask)
             if prefix_keys and len(prefix_keys) > 0:
                 prefix_keys += batch_hashes
+
+        if len(exists_mask) > 0:
+            mask_tensor = torch.tensor(exists_mask, dtype=torch.int)
+            self._all_reduce_prefetch_groups(
+                mask_tensor, torch.distributed.ReduceOp.MIN
+            )
+            exists_mask = [bool(x) for x in mask_tensor.tolist()]
+
+        operation.all_hash_values = hash_value
+        if len(exists_mask) != len(hash_value):
+            hash_value = hash_value[: len(exists_mask)]
+            operation.all_hash_values = hash_value
+        operation.exists_mask = exists_mask
+        operation.use_hole_transfer = any(exists_mask) and (
+            not all(exists_mask) or getattr(self, "storage_supports_page_mask", False)
+        )
+        if operation.use_hole_transfer:
+            storage_query_count = sum(exists_mask) * self.page_size
+        else:
+            storage_query_count = (
+                next(
+                    (i for i, exists in enumerate(exists_mask) if not exists),
+                    len(exists_mask),
+                )
+                * self.page_size
+            )
+            operation.materialization_done = True
+            operation.completed_mask = [True] * (storage_query_count // self.page_size)
 
         return hash_value, storage_query_count
 
@@ -1013,13 +1234,14 @@ class HiCacheController:
                 if operation is None:
                     continue
                 hash_value, storage_hit_count = self._storage_hit_query(operation)
-                storage_hit_count_tensor = torch.tensor(
-                    storage_hit_count, dtype=torch.int
-                )
-                self._all_reduce_prefetch_groups(
-                    storage_hit_count_tensor, torch.distributed.ReduceOp.MIN
-                )
-                storage_hit_count = storage_hit_count_tensor.item()
+                if not operation.use_hole_transfer:
+                    storage_hit_count_tensor = torch.tensor(
+                        storage_hit_count, dtype=torch.int
+                    )
+                    self._all_reduce_prefetch_groups(
+                        storage_hit_count_tensor, torch.distributed.ReduceOp.MIN
+                    )
+                    storage_hit_count = storage_hit_count_tensor.item()
 
                 if storage_hit_count < self.prefetch_threshold:
                     # not to prefetch if not enough benefits
@@ -1032,11 +1254,25 @@ class HiCacheController:
                     operation.hash_value = hash_value[
                         : (storage_hit_count // self.page_size)
                     ]
-                    # free the pre-allocated memory for pages that are not hit
-                    self.append_host_mem_release(
-                        operation.host_indices[storage_hit_count:]
-                    )
-                    operation.host_indices = operation.host_indices[:storage_hit_count]
+                    if operation.use_hole_transfer:
+                        operation.hash_value = hash_value
+                    if not operation.use_hole_transfer:
+                        operation.all_hash_values = operation.hash_value
+                        operation.exists_mask = [True] * len(operation.hash_value)
+                        operation.completed_mask = operation.exists_mask.copy()
+                        operation.materialized_ranges = self._build_materialized_ranges(
+                            operation.completed_mask,
+                            operation.all_hash_values,
+                            operation.host_indices,
+                        )
+                    if not operation.use_hole_transfer:
+                        # free the pre-allocated memory for pages that are not hit
+                        self.append_host_mem_release(
+                            operation.host_indices[storage_hit_count:]
+                        )
+                        operation.host_indices = operation.host_indices[
+                            :storage_hit_count
+                        ]
                     logger.debug(
                         f"Prefetching {len(operation.hash_value)} pages for request {operation.request_id}."
                     )

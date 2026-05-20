@@ -7,6 +7,7 @@ from typing import (
     Callable,
     List,
     Optional,
+    Union,
 )
 
 import torch
@@ -92,7 +93,7 @@ class SchedulerOutputStreamer:
         self,
         reqs: List[Req],
         return_logprob: bool,
-        skip_req: Optional[Req] = None,
+        skip_req: Optional[Union[Req, List[Req]]] = None,
     ):
         """Stream the output to detokenizer."""
         if self.is_generation:
@@ -118,7 +119,7 @@ class SchedulerOutputStreamer:
         self,
         reqs: List[Req],
         return_logprob: bool,
-        skip_req: Optional[Req] = None,
+        skip_req: Optional[Union[Req, List[Req]]] = None,
         is_idle_batch: bool = False,
     ):
         acc = _GenerationStreamAccumulator(
@@ -130,9 +131,11 @@ class SchedulerOutputStreamer:
             get_cached_tokens_details=self.get_cached_tokens_details,
         )
         load = self.load_inquirer_get_loads(GetLoadsReqInput(include=["core"]))
+        skip_reqs = set(skip_req) if isinstance(skip_req, list) else {skip_req}
+        skip_reqs.discard(None)
 
         for req in reqs:
-            if req is skip_req:
+            if req in skip_reqs:
                 continue
             if req.finished() and req.finished_output:
                 # With the overlap schedule, a request will try to output twice and hit this line twice

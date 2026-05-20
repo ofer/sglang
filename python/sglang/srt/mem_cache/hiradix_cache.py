@@ -23,6 +23,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
     InsertParams,
     InsertResult,
+    HoleFillState,
     MatchPrefixParams,
     MatchResult,
 )
@@ -171,6 +172,7 @@ class HiRadixCache(RadixCache):
         # track per-request tokens loaded from storage (L3 hits)
         # key: request_id, value: number of tokens actually loaded from storage
         self.prefetch_loaded_tokens_by_reqid: dict[str, int] = {}
+        self.prefetch_hole_state_by_reqid: dict[str, HoleFillState] = {}
         # todo: dynamically adjust the threshold
         self.write_through_threshold = (
             1 if server_args.hicache_write_policy == "write_through" else 2
@@ -624,10 +626,13 @@ class HiRadixCache(RadixCache):
 
     def reset(self):
         TreeNode.counter = 0
+        for state in self.prefetch_hole_state_by_reqid.values():
+            self.free_hole_fill_state(state)
         self.cache_controller.reset()
         self.token_to_kv_pool_host.clear()
         # Clear per-request tracking dicts
         self.prefetch_loaded_tokens_by_reqid.clear()
+        self.prefetch_hole_state_by_reqid.clear()
         self.evictable_host_leaves.clear()
         super().reset()
 
@@ -795,8 +800,9 @@ class HiRadixCache(RadixCache):
             finish_count += 1
             # no need to sync across TP workers as batch forwarding is synced
             for ack_id in ack_list:
-                end_node = self.ongoing_load_back.pop(ack_id)
-                self.dec_lock_ref(end_node)
+                end_node = self.ongoing_load_back.pop(ack_id, None)
+                if end_node is not None:
+                    self.dec_lock_ref(end_node)
 
         # ACK until all events are processed
         del self.cache_controller.ack_load_queue[:finish_count]
@@ -970,7 +976,7 @@ class HiRadixCache(RadixCache):
                 heapq.heappush(eviction_heap, (new_priority, x.parent))
 
     def load_back(
-        self, node: TreeNode, mem_quota: Optional[int] = None
+        self, node: TreeNode, mem_quota: Optional[int] = None, force: bool = False
     ) -> Optional[torch.Tensor]:
 
         start_time = time.perf_counter()
@@ -991,7 +997,7 @@ class HiRadixCache(RadixCache):
 
         # load it all or not at all
         host_indices = torch.cat([n.host_value for n in nodes_to_load])
-        if len(host_indices) < self.load_back_threshold or (
+        if (not force and len(host_indices) < self.load_back_threshold) or (
             len(host_indices) > mem_quota + delta if mem_quota is not None else False
         ):
             # skip loading back if the total size is too small or exceeding the memory quota
@@ -1045,7 +1051,84 @@ class HiRadixCache(RadixCache):
         self,
         params: InitLoadBackParams,
     ):
+        start_time = time.perf_counter()
+        req = params.req
         last_node = params.best_match_node
+        if last_node is None:
+            last_node = self.root_node
+        if req is not None and getattr(req, "hole_fill_state", None) is not None:
+            state = req.hole_fill_state
+            mem_quota = params.mem_quota
+            loading_values = None
+            if last_node.evicted:
+                loading_values = self.load_back(last_node, mem_quota, force=True)
+                if loading_values is None:
+                    self.free_hole_fill_state(req.hole_fill_state)
+                    req.hole_fill_state = None
+                    req.host_hit_length = 0
+                    return self._empty_match_result.device_indices, last_node
+                while last_node.evicted:
+                    last_node = last_node.parent
+            prefix_len = min(
+                max(len(req.prefix_indices), getattr(req, "host_hit_length", 0)),
+                state.original_prefix_token_len,
+            )
+            ranges = state.ranges
+            if not ranges:
+                return self._empty_match_result.device_indices, params.best_match_node
+            loaded = []
+            preloaded_len = 0
+            if loading_values is not None:
+                loaded.append(loading_values)
+                preloaded_len = len(loading_values)
+            for page_range in ranges:
+                start = page_range.start_page * self.page_size
+                end = start + page_range.page_count * self.page_size
+                if start >= prefix_len:
+                    break
+                if end <= preloaded_len:
+                    continue
+                if not page_range.loaded or page_range.host_indices is None:
+                    if start < prefix_len <= end:
+                        break
+                    continue
+                consumed_tokens = min(end, prefix_len) - start
+                if consumed_tokens <= 0:
+                    continue
+                loaded.append(page_range.host_indices[:consumed_tokens])
+                if end <= prefix_len:
+                    page_range.host_indices = None
+                else:
+                    consumed_pages = consumed_tokens // self.page_size
+                    page_range.start_page += consumed_pages
+                    page_range.page_count -= consumed_pages
+                    if page_range.hash_values is not None:
+                        page_range.hash_values = page_range.hash_values[consumed_pages:]
+                    page_range.host_indices = page_range.host_indices[consumed_tokens:]
+            if not loaded:
+                return self._empty_match_result.device_indices, params.best_match_node
+            host_indices = torch.cat(loaded)
+            if len(host_indices) == 0:
+                return self._empty_match_result.device_indices, params.best_match_node
+            node_id = last_node.id
+            device_indices = self.cache_controller.load(
+                host_indices=host_indices, node_id=node_id
+            )
+            if device_indices is None:
+                self.free_hole_fill_state(req.hole_fill_state)
+                req.hole_fill_state = None
+                req.host_hit_length = 0
+                return self._empty_match_result.device_indices, last_node
+            self.ongoing_load_back[node_id] = last_node
+            if self.metrics_collector is not None:
+                self.metrics_collector.observe_load_back_duration(
+                    time.perf_counter() - start_time
+                )
+                self.metrics_collector.increment_load_back_num_tokens(
+                    len(device_indices)
+                )
+            return device_indices, last_node
+
         mem_quota = params.mem_quota
         if last_node.evicted:
             loading_values = self.load_back(last_node, mem_quota)
@@ -1115,16 +1198,30 @@ class HiRadixCache(RadixCache):
         timeout = min(cfg.max, cfg.base + cfg.per_ki_token * num_tokens / 1024)
         return time.monotonic() - operation.start_time > timeout
 
+    def _node_prefix_token_len(self, node: TreeNode) -> int:
+        prefix_len = 0
+        while node is not None and node is not self.root_node:
+            key = getattr(node, "key", None)
+            if key is not None:
+                prefix_len += len(key)
+            node = getattr(node, "parent", None)
+        return prefix_len
+
     def can_terminate_prefetch(self, operation: PrefetchOperation):
         can_terminate = True
+        use_hole_transfer = getattr(operation, "use_hole_transfer", False)
+        materialization_done = getattr(operation, "materialization_done", False)
+
+        if use_hole_transfer and not materialization_done:
+            return False
 
         if self.prefetch_stop_policy == "best_effort":
-            return can_terminate
+            return can_terminate and (not use_hole_transfer or materialization_done)
 
         if len(operation.hash_value) == 0:
             completed = False
         else:
-            completed = (
+            completed = materialization_done or (
                 operation.completed_tokens == len(operation.hash_value) * self.page_size
             )
 
@@ -1172,6 +1269,20 @@ class HiRadixCache(RadixCache):
         )
         logger.debug(f"Prefetch {req_id} completed with {completed_tokens} tokens")
 
+        base_token_len = self._node_prefix_token_len(last_host_node)
+        has_holes = (
+            operation.use_hole_transfer
+            and operation.materialization_done
+            and any(not x for x in operation.completed_mask)
+        )
+        if has_holes:
+            first_missing = next(
+                (r for r in operation.materialized_ranges if not r.loaded), None
+            )
+            completed_tokens = (
+                first_missing.start_page * self.page_size if first_missing else 0
+            )
+
         min_completed_tokens = completed_tokens
         # Synchronize workers before mutating host cache tree state.
         completed_tokens_tensor = torch.tensor(min_completed_tokens, dtype=torch.int)
@@ -1189,15 +1300,48 @@ class HiRadixCache(RadixCache):
         )
 
         self.cache_controller.mem_pool_host.free(host_indices[:matched_length])
-        self.cache_controller.append_host_mem_release(
-            host_indices[min_completed_tokens:completed_tokens]
-        )
+        if operation.use_hole_transfer:
+            for page_range in operation.materialized_ranges:
+                if (
+                    page_range.loaded
+                    and page_range.start_page * self.page_size < min_completed_tokens
+                ):
+                    page_range.host_indices = None
+        if not operation.use_hole_transfer:
+            self.cache_controller.append_host_mem_release(
+                host_indices[min_completed_tokens:completed_tokens]
+            )
+        if has_holes:
+            page_offset = base_token_len // self.page_size
+            ranges = operation.materialized_ranges
+            if page_offset:
+                for page_range in ranges:
+                    page_range.start_page += page_offset
+            first_missing = next((r for r in ranges if not r.loaded), None)
+            first_loaded_token_len = (
+                first_missing.start_page * self.page_size if first_missing else 0
+            )
+            self.free_hole_fill_state(
+                self.prefetch_hole_state_by_reqid.pop(req_id, None)
+            )
+            self.prefetch_hole_state_by_reqid[req_id] = HoleFillState(
+                ranges=ranges,
+                original_prefix_token_len=base_token_len + len(prefetch_key),
+                first_loaded_token_len=first_loaded_token_len,
+            )
         last_host_node.release_host()
         del self.ongoing_prefetch[req_id]
         self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
 
         # Track tokens actually loaded from storage for this request (L3 hits)
         loaded_from_storage = min_completed_tokens - matched_length
+        if has_holes:
+            loaded_from_storage = (
+                sum(int(completed) for completed in operation.completed_mask)
+                * self.page_size
+                - matched_length
+            )
+            loaded_from_storage = max(0, loaded_from_storage)
         self.prefetch_loaded_tokens_by_reqid[req_id] = loaded_from_storage
 
         if self.enable_storage_metrics:
@@ -1205,7 +1349,16 @@ class HiRadixCache(RadixCache):
 
         return True
 
+    def free_hole_fill_state(self, state: Optional[HoleFillState]) -> None:
+        if state is None:
+            return
+        for page_range in state.ranges:
+            if page_range.loaded and page_range.host_indices is not None:
+                self.cache_controller.mem_pool_host.free(page_range.host_indices)
+                page_range.host_indices = None
+
     def terminate_prefetch(self, req_id: str):
+        self.free_hole_fill_state(self.prefetch_hole_state_by_reqid.pop(req_id, None))
         if req_id not in self.ongoing_prefetch:
             return
 
@@ -1221,6 +1374,9 @@ class HiRadixCache(RadixCache):
         This should be called after check_prefetch_progress() returns True.
         """
         return self.prefetch_loaded_tokens_by_reqid.pop(req_id, 0)
+
+    def pop_prefetch_hole_state(self, req_id: str) -> Optional[HoleFillState]:
+        return self.prefetch_hole_state_by_reqid.pop(req_id, None)
 
     def match_prefix(self, params: MatchPrefixParams):
         if self.disable:
@@ -1495,6 +1651,7 @@ class HiRadixCache(RadixCache):
     def release_aborted_request(self, rid: str):
         # Clean up storage hit tracking for aborted request
         self.prefetch_loaded_tokens_by_reqid.pop(rid, None)
+        self.free_hole_fill_state(self.prefetch_hole_state_by_reqid.pop(rid, None))
 
         if rid not in self.ongoing_prefetch:
             return

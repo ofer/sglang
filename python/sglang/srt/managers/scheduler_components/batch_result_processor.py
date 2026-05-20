@@ -4,6 +4,7 @@ import logging
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     List,
     Optional,
@@ -13,27 +14,16 @@ from typing import (
 
 import torch
 
-from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.environ import envs
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.managers.io_struct import AbortReq
-from sglang.srt.managers.schedule_batch import (
-    Req,
-    ScheduleBatch,
-)
-from sglang.srt.mem_cache.common import (
-    maybe_cache_unfinished_req,
-    release_kv_cache,
-)
-from sglang.srt.server_args import get_global_server_args
-from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
-from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.utils import DisaggregationMode
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
         DecodeKVCacheOffloadManager,
     )
+    from sglang.srt.managers.io_struct import AbortReq
     from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
     from sglang.srt.managers.scheduler_components.logprob_result_processor import (
         SchedulerLogprobResultProcessor,
@@ -45,6 +35,10 @@ if TYPE_CHECKING:
         SchedulerOutputStreamer,
     )
     from sglang.srt.managers.tp_worker import BaseTpWorker
+    from sglang.srt.managers.schedule_batch import (
+        Req,
+        ScheduleBatch,
+    )
     from sglang.srt.managers.utils import (
         EmbeddingBatchResult,
         GenerationBatchResult,
@@ -56,6 +50,40 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+
+def get_global_experts_capturer():
+    from sglang.srt.state_capturer.routed_experts import (
+        get_global_experts_capturer as _get_global_experts_capturer,
+    )
+
+    return _get_global_experts_capturer()
+
+
+def get_global_indexer_capturer():
+    from sglang.srt.state_capturer.indexer_topk import (
+        get_global_indexer_capturer as _get_global_indexer_capturer,
+    )
+
+    return _get_global_indexer_capturer()
+
+
+def _abort_req(**kwargs: Any):
+    from sglang.srt.managers.io_struct import AbortReq
+
+    return AbortReq(**kwargs)
+
+
+def maybe_cache_unfinished_req(req: "Req", tree_cache: "BasePrefixCache", **kwargs):
+    if getattr(req, "skip_radix_cache_insert", False):
+        return
+    tree_cache.cache_unfinished_req(req, **kwargs)
+
+
+def release_kv_cache(req: "Req", tree_cache: "BasePrefixCache", is_insert: bool = True):
+    from sglang.srt.mem_cache.common import release_kv_cache as _release_kv_cache
+
+    _release_kv_cache(req, tree_cache, is_insert=is_insert)
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -80,7 +108,10 @@ class SchedulerBatchResultProcessor:
     abort_request: Callable
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
-        assert self.disaggregation_mode == DisaggregationMode.DECODE
+        assert (
+            getattr(self.disaggregation_mode, "value", self.disaggregation_mode)
+            == "decode"
+        )
         use_free_group = self.server_args.disaggregation_decode_enable_radix_cache
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_begin()
@@ -177,7 +208,8 @@ class SchedulerBatchResultProcessor:
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
-        skip_stream_req = None
+        hole_fill_reqs = []
+        skip_stream_reqs = []
 
         if self.is_generation:
             if result.copy_done is not None:
@@ -211,6 +243,12 @@ class SchedulerBatchResultProcessor:
             logprob_pt = 0
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
+                if getattr(req, "hole_fill_no_sample", False):
+                    hole_fill_reqs.append(req)
+                    skip_stream_reqs.append(req)
+                    if hasattr(req, "hole_fill_no_sample"):
+                        req.hole_fill_no_sample = False
+                    continue
                 if req.finished() or req.is_retracted:
                     # decode req in mixed batch or retracted req
                     continue
@@ -264,11 +302,8 @@ class SchedulerBatchResultProcessor:
 
                 else:
                     # being chunked reqs' prefill is not finished
+                    skip_stream_reqs.append(req)
                     req.inflight_middle_chunks -= 1
-                    # There is only at most one request being currently chunked.
-                    # Because this request does not finish prefill,
-                    # we don't want to stream the request currently being chunked.
-                    skip_stream_req = req
 
                     # Incrementally update input logprobs.
                     if batch.return_logprob:
@@ -321,8 +356,10 @@ class SchedulerBatchResultProcessor:
                     req.time_stats.set_last_chunked_prefill_finish_time()
 
         self.output_streamer.stream_output(
-            batch.reqs, batch.return_logprob, skip_stream_req
+            batch.reqs, batch.return_logprob, skip_stream_reqs
         )
+        for req in hole_fill_reqs:
+            self._finish_hole_fill_round(req)
 
         can_run_cuda_graph = result.can_run_cuda_graph
         self.metrics_reporter.report_prefill_stats(
@@ -331,6 +368,116 @@ class SchedulerBatchResultProcessor:
             can_run_cuda_graph=can_run_cuda_graph,
             dp_cooperation_info=batch.dp_cooperation_info,
         )
+
+    def _finish_hole_fill_round(self, req: Req) -> None:
+        state = getattr(req, "hole_fill_state", None)
+        if state is None or req.req_pool_idx is None:
+            return
+        req.inflight_middle_chunks = max(0, req.inflight_middle_chunks - 1)
+
+        def fallback_to_compute_suffix() -> None:
+            first_unavailable_token = min(
+                len(req.prefix_indices),
+                state.original_prefix_token_len,
+            )
+            if hasattr(self.tree_cache, "free_hole_fill_state"):
+                self.tree_cache.free_hole_fill_state(state)
+            if first_unavailable_token >= state.original_prefix_token_len:
+                req.hole_fill_state = None
+                return
+            page_size = self.tree_cache.page_size
+            page_range = state.ranges[state.current_range_index]
+            page_range.start_page = first_unavailable_token // page_size
+            page_range.page_count = max(
+                1,
+                (
+                    state.original_prefix_token_len
+                    - page_range.start_page * page_size
+                    + page_size
+                    - 1
+                )
+                // page_size,
+            )
+            page_range.loaded = False
+            page_range.host_indices = None
+            page_range.hash_values = None
+            state.ranges = state.ranges[: state.current_range_index] + [page_range]
+            req.hole_fill_no_sample = False
+            req.prefix_indices = req.prefix_indices[:first_unavailable_token]
+            req.fill_ids = (req.origin_input_ids + req.output_ids)[
+                : state.original_prefix_token_len
+            ]
+            req.host_hit_length = len(req.prefix_indices)
+            req.last_node = self.tree_cache.root_node
+            req.cache_protected_len = min(
+                req.cache_protected_len, len(req.prefix_indices)
+            )
+            req.kv_committed_len = max(req.kv_committed_len, len(req.prefix_indices))
+            req.kv_allocated_len = max(req.kv_allocated_len, len(req.prefix_indices))
+
+        if state.current_range_index >= len(state.ranges):
+            if hasattr(req, "hole_fill_state"):
+                req.hole_fill_state = None
+            return
+
+        missing = state.ranges[state.current_range_index]
+        missing_start = missing.start_page * self.tree_cache.page_size
+        missing_end = missing_start + missing.page_count * self.tree_cache.page_size
+        req.cache_protected_len = min(
+            req.cache_protected_len,
+            getattr(req, "_hole_fill_prefix_len_before_load", req.cache_protected_len),
+        )
+        req.prefix_indices = self.req_to_token_pool.req_to_token[
+            req.req_pool_idx, :missing_end
+        ].to(dtype=torch.int64, copy=True)
+        state.current_range_index += 1
+
+        while state.current_range_index < len(state.ranges):
+            page_range = state.ranges[state.current_range_index]
+            if not page_range.loaded:
+                break
+            if page_range.host_indices is None:
+                fallback_to_compute_suffix()
+                break
+            device_indices = self.tree_cache.cache_controller.load(
+                host_indices=page_range.host_indices
+            )
+            if device_indices is None:
+                fallback_to_compute_suffix()
+                break
+            consumer_index = self.tree_cache.ready_to_load_host_cache()
+            if consumer_index >= 0:
+                req._hole_fill_hicache_consumer_index = consumer_index
+            page_range.host_indices = None
+            start = page_range.start_page * self.tree_cache.page_size
+            end = start + page_range.page_count * self.tree_cache.page_size
+            self.req_to_token_pool.write(
+                (req.req_pool_idx, slice(start, end)), device_indices
+            )
+            req.prefix_indices = torch.cat([req.prefix_indices, device_indices])
+            req.kv_committed_len = max(req.kv_committed_len, end)
+            req.kv_allocated_len = max(req.kv_allocated_len, end)
+            state.current_range_index += 1
+
+        if (
+            getattr(req, "hole_fill_state", None) is not None
+            and not getattr(req, "hole_fill_state").active
+        ):
+            # Keep the inactive state until the next scheduling pass so
+            # init_next_round_input skips radix rematch once and preserves the
+            # physically assembled prefix for the first real prefill.
+            req.fill_ids = req.origin_input_ids + req.output_ids
+            if hasattr(req, "_hole_fill_saved_logprob_start_len"):
+                req.logprob_start_len = req._hole_fill_saved_logprob_start_len
+                delattr(req, "_hole_fill_saved_logprob_start_len")
+            req.extend_input_len = len(req.fill_ids) - len(req.prefix_indices)
+            req.extend_logprob_start_len = req.extend_input_len
+            req.host_hit_length = req.storage_hit_length
+            req.cache_protected_len = len(req.prefix_indices)
+            req.kv_committed_len = max(req.kv_committed_len, len(req.prefix_indices))
+            req.kv_allocated_len = max(req.kv_allocated_len, len(req.prefix_indices))
+            if hasattr(req, "_hole_fill_prefix_len_before_load"):
+                delattr(req, "_hole_fill_prefix_len_before_load")
 
     def _convert_embeddings(self, *, result: EmbeddingBatchResult) -> list:
         is_sparse = envs.SGLANG_EMBEDDINGS_SPARSE_HEAD.is_set()
@@ -442,7 +589,7 @@ class SchedulerBatchResultProcessor:
             logger.error(
                 f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
             )
-            self.abort_request(AbortReq(rid=req.rid))
+            self.abort_request(_abort_req(rid=req.rid))
         req.grammar.finished = req.finished()
 
     def _apply_chunked_prefill_logprobs(
@@ -753,7 +900,7 @@ class SchedulerBatchResultProcessor:
             logger.error(
                 f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
             )
-            self.abort_request(AbortReq(rid=req.rid))
+            self.abort_request(_abort_req(rid=req.rid))
         req.grammar.finished = req.finished()
 
     def _handle_finished_req(

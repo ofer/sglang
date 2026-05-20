@@ -699,6 +699,9 @@ class PrefillAdder:
 
     @contextmanager
     def _lock_node(self, last_node: TreeNode):
+        if last_node is None:
+            yield None
+            return
         dec_lock_params = None
         try:
             result = self.tree_cache.inc_lock_ref(last_node)
@@ -873,7 +876,11 @@ class PrefillAdder:
                 if swa_needed >= self.rem_swa_tokens:
                     return AddReqResult.NO_TOKEN
 
-            if req.host_hit_length > 0:
+            if (
+                req.host_hit_length > 0
+                or getattr(req, "hole_fill_state", None) is not None
+            ):
+                req._hole_fill_prefix_len_before_load = len(req.prefix_indices)
                 new_indices, req.last_node = self.tree_cache.init_load_back(
                     InitLoadBackParams(
                         best_match_node=req.best_match_node,

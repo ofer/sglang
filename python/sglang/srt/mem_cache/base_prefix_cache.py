@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from typing import (
     TYPE_CHECKING,
     Any,
+    List,
     NamedTuple,
     Optional,
     Protocol,
@@ -175,6 +176,28 @@ class MatchResult(NamedTuple):
     host_hit_length: int = 0
     mamba_branching_seqlen: Optional[int] = None
     cache_protected_len: Optional[int] = None
+
+
+@dataclasses.dataclass
+class HoleFillState:
+    ranges: List[Any]
+    current_range_index: int = 0
+    original_prefix_token_len: int = 0
+    first_loaded_token_len: int = 0
+    started: bool = False
+
+    @property
+    def active(self) -> bool:
+        return self.current_range_index < len(self.ranges)
+
+    def first_missing_range(self):
+        for i in range(self.current_range_index, len(self.ranges)):
+            page_range = self.ranges[i]
+            if not page_range.loaded:
+                self.current_range_index = i
+                return page_range
+        self.current_range_index = len(self.ranges)
+        return None
 
 
 def zero_match_result(tree_cache, match_result: "MatchResult") -> "MatchResult":

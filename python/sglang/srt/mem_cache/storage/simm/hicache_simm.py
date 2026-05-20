@@ -496,6 +496,14 @@ class HiCacheSiMM(HiCacheStorage):
     def batch_exists(
         self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
+        exists_mask = self.batch_exists_mask(keys, extra_info)
+        return next(
+            (i for i, exists in enumerate(exists_mask) if not exists), len(exists_mask)
+        )
+
+    def batch_exists_mask(
+        self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
+    ) -> List[bool]:
         if self.is_mla_backend:
             query_keys = [f"{key}_{self.mla_suffix}_k" for key in keys]
             key_multiplier = 1
@@ -513,10 +521,17 @@ class HiCacheSiMM(HiCacheStorage):
             logger.info(
                 f"SiMM batch exists {len(keys)} keys, using {(t2 - t1)/1000} us"
             )
-        for i in range(len(query_keys)):
-            if not exist_result[i]:
-                return i // key_multiplier
-        return len(query_keys) // key_multiplier
+        if key_multiplier == 1:
+            return [
+                i < len(exist_result) and bool(exist_result[i])
+                for i in range(len(keys))
+            ]
+        return [
+            2 * i + 1 < len(exist_result)
+            and bool(exist_result[2 * i])
+            and bool(exist_result[2 * i + 1])
+            for i in range(len(keys))
+        ]
 
     def _put_batch_zero_copy_impl(
         self, key_strs: List[str], buffer_ptrs: List[int], buffer_sizes: List[int]

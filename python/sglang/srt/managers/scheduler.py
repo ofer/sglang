@@ -2003,7 +2003,10 @@ class Scheduler(
             if last_host_node.backuped or last_host_node is self.tree_cache.root_node:
                 last_hash = last_host_node.get_last_hash_value()
                 matched_len = len(req.prefix_indices) + req.host_hit_length
-                new_input_tokens = req.fill_ids[matched_len:]
+                # Keep storage materialization aligned with match_prefix: the last
+                # prompt token still needs a forward pass to produce logits.
+                prefetchable_len = req._compute_max_prefix_len(len(req.fill_ids))
+                new_input_tokens = req.fill_ids[matched_len:prefetchable_len]
 
                 prefix_keys = (
                     last_host_node.get_prefix_hash_values(last_host_node.parent)
@@ -2264,6 +2267,7 @@ class Scheduler(
             self._fpm_batch_t0 = time.monotonic()
         self._abort_on_waiting_timeout()
         self._abort_on_running_timeout()
+        self._requeue_ready_hole_fill_reqs()
         if self.dllm_config is not None:
             self.dllm_manager.filter_finished_reqs()
 
@@ -2273,7 +2277,8 @@ class Scheduler(
         if self.dllm_config is not None and self.dllm_manager.any_staging_reqs():
             chunked_req_to_exclude.update(self.dllm_manager.staging_queue)
             for req in self.dllm_manager.staging_queue:
-                self.stash_chunked_request(req)
+                if getattr(req, "hole_fill_state", None) is None:
+                    self.stash_chunked_request(req)
 
         if self.chunked_req is not None:
             # Move the chunked request out of the batch so that we can merge
@@ -2281,7 +2286,8 @@ class Scheduler(
             chunked_req_to_exclude.add(self.chunked_req)
 
             if self._chunked_req_scheduled_last_iter:
-                self.stash_chunked_request(self.chunked_req)
+                if getattr(self.chunked_req, "hole_fill_state", None) is None:
+                    self.stash_chunked_request(self.chunked_req)
 
         # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
         if self.enable_hisparse:
@@ -2308,6 +2314,18 @@ class Scheduler(
 
             if self.dllm_config is not None and self.last_batch.reqs:
                 chunked_req_to_exclude.update(self.last_batch.reqs)
+
+            for req in self.last_batch.reqs:
+                if (
+                    getattr(req, "hole_fill_state", None) is not None
+                    and req.inflight_middle_chunks == 0
+                    and req.req_pool_idx is not None
+                ):
+                    chunked_req_to_exclude.add(req)
+                    if req not in self.waiting_queue:
+                        req.last_node = None
+                        req.time_stats.wait_queue_entry_time = 0.0
+                        self.waiting_queue.insert(0, req)
 
             # Filter batch
             last_bs = self.last_batch.batch_size()
@@ -2381,6 +2399,32 @@ class Scheduler(
                 ret.fpm_start_time = self._fpm_batch_t0
 
         return ret
+
+    def _requeue_ready_hole_fill_reqs(self):
+        if self.running_batch.is_empty():
+            return
+        ready = [
+            req
+            for req in self.running_batch.reqs
+            if getattr(req, "hole_fill_state", None) is not None
+            and req.inflight_middle_chunks == 0
+        ]
+        if not ready:
+            return
+        for req in ready:
+            req.last_node = None
+        self.running_batch.filter_batch(
+            chunked_req_to_exclude=ready, v1_spec_info_filtered=True
+        )
+        if self.running_batch.is_empty():
+            self.running_batch.batch_is_full = False
+        for req in reversed(ready):
+            if req not in self.waiting_queue:
+                req.time_stats.wait_queue_entry_time = 0.0
+                self.waiting_queue.insert(0, req)
+        if self.chunked_req in ready:
+            self.chunked_req = None
+            self._chunked_req_scheduled_last_iter = False
 
     def get_num_allocatable_reqs(self, running_bs):
         res = get_global_server_args().pp_max_micro_batch_size - running_bs
@@ -2518,22 +2562,48 @@ class Scheduler(
                 ):
                     break
 
+            requeued_hole_fill = False
             if self.enable_hicache_storage:
-                prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
-                if not prefetch_done:
-                    # skip staging requests that are ongoing prefetch
-                    continue
-                # Pop the number of tokens loaded from storage (L3 hits)
-                req.storage_hit_length = self.tree_cache.pop_prefetch_loaded_tokens(
-                    req.rid
-                )
-
+                if getattr(req, "hole_fill_state", None) is None:
+                    prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
+                    if not prefetch_done:
+                        # skip staging requests that are ongoing prefetch
+                        continue
+                    # Pop the number of tokens loaded from storage (L3 hits)
+                    req.host_hit_length = 0
+                    req.storage_hit_length = self.tree_cache.pop_prefetch_loaded_tokens(
+                        req.rid
+                    )
+                    if self.is_generation:
+                        setattr(
+                            req,
+                            "hole_fill_state",
+                            self.tree_cache.pop_prefetch_hole_state(req.rid),
+                        )
+                    else:
+                        hole_state = self.tree_cache.pop_prefetch_hole_state(req.rid)
+                        if hasattr(self.tree_cache, "free_hole_fill_state"):
+                            self.tree_cache.free_hole_fill_state(hole_state)
+                    hole_state = getattr(req, "hole_fill_state", None)
+                    if hole_state is not None:
+                        req.host_hit_length = max(
+                            req.host_hit_length,
+                            hole_state.first_loaded_token_len,
+                        )
+                else:
+                    requeued_hole_fill = True
             req.init_next_round_input(self.tree_cache)
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+            if (
+                requeued_hole_fill
+                and len(adder.can_run_list) > 0
+                and req is adder.can_run_list[-1]
+            ):
+                req.time_stats.set_wait_queue_entry_time()
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -2601,9 +2671,30 @@ class Scheduler(
         self.max_prefill_bs = max(self.max_prefill_bs, len(can_run_list))
         if self.enable_hierarchical_cache:
             # todo (zhiqiang): disable cuda graph execution if hicache loading triggered
-            new_batch.hicache_consumer_index = (
-                self.tree_cache.ready_to_load_host_cache()
-            )
+            consumer_index = self.tree_cache.ready_to_load_host_cache()
+            for req in can_run_list:
+                pending_consumer_index = getattr(
+                    req, "_hole_fill_hicache_consumer_index", -1
+                )
+                if pending_consumer_index >= 0:
+                    if consumer_index >= 0 and consumer_index != pending_consumer_index:
+                        logger.warning(
+                            "Ignoring stale hole-fill HiCache consumer index %s; active index is %s.",
+                            pending_consumer_index,
+                            consumer_index,
+                        )
+                    elif consumer_index < 0:
+                        consumer_index = pending_consumer_index
+                    delattr(req, "_hole_fill_hicache_consumer_index")
+            new_batch.hicache_consumer_index = consumer_index
+
+        for req in can_run_list:
+            if (
+                getattr(req, "hole_fill_state", None) is not None
+                and not req.hole_fill_state.active
+            ):
+                if hasattr(req, "hole_fill_state"):
+                    req.hole_fill_state = None
 
         new_batch.prepare_for_extend()
 
@@ -3225,6 +3316,14 @@ class Scheduler(
 
         if ok or (not self.enable_hicache_storage):
             # Treat "already disabled / nothing to do" as success for idempotence.
+            for req in self.waiting_queue:
+                hole_state = getattr(req, "hole_fill_state", None)
+                if hasattr(self.tree_cache, "free_hole_fill_state"):
+                    self.tree_cache.free_hole_fill_state(hole_state)
+                if hasattr(req, "hole_fill_state"):
+                    req.hole_fill_state = None
+                if hasattr(req, "hole_fill_no_sample"):
+                    req.hole_fill_no_sample = False
             self.enable_hicache_storage = False
             self.server_args.hicache_storage_backend = None
             self.server_args.hicache_storage_backend_extra_config = None

@@ -519,18 +519,27 @@ class HiCacheHF3FS(HiCacheStorage):
     def batch_exists(
         self, keys: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
+        exists_mask = self.batch_exists_mask(keys, extra_info)
+        return next(
+            (i for i, exists in enumerate(exists_mask) if not exists), len(exists_mask)
+        )
+
+    def batch_exists_mask(
+        self, keys: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
+    ) -> List[bool]:
+        page_count = len(keys)
         factor = 1
         if self.is_zero_copy and not self.is_mla_model:
             keys = self._get_mha_zero_copy_keys(keys)
             factor = 2
 
         results = self.metadata_client.exists(self.rank, keys)
-
-        i = 0
-        while i < len(keys) and results[i]:
-            i += 1
-
-        return i // factor
+        if factor == 1:
+            return results
+        return [
+            2 * i + 1 < len(results) and results[2 * i] and results[2 * i + 1]
+            for i in range(page_count)
+        ]
 
     def clear(self) -> None:
         try:

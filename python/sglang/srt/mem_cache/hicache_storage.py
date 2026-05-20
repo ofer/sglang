@@ -304,6 +304,13 @@ class HiCacheStorage(ABC):
                 return i
         return len(keys)
 
+    def batch_exists_mask(
+        self, keys: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
+    ) -> List[bool]:
+        """Return per-key existence while preserving longest-prefix backends."""
+        hit_count = self.batch_exists(keys, extra_info)
+        return [i < hit_count for i in range(len(keys))]
+
     def clear(self) -> None:
         pass
 
@@ -420,6 +427,11 @@ class HiCacheFile(HiCacheStorage):
         key = self._get_suffixed_key(key)
         tensor_path = os.path.join(self.file_path, f"{key}.bin")
         return os.path.exists(tensor_path)
+
+    def batch_exists_mask(
+        self, keys: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
+    ) -> List[bool]:
+        return [self.exists(key) for key in keys]
 
     def _collect_existing_component_keys(
         self,

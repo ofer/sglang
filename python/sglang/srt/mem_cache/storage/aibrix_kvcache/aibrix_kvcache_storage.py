@@ -153,5 +153,11 @@ class AibrixKVCacheStorage(HiCacheStorage):
             return status.value // self.page_size
         return 0
 
+    def batch_exists_mask(
+        self, keys: List[str], extra_info: Optional[HiCacheStorageExtraInfo] = None
+    ) -> List[bool]:
+        hit_count = self.batch_exists(keys, extra_info)
+        return [i < hit_count for i in range(len(keys))]
+
     def exists(self, key: str) -> bool | dict:
         return self.batch_exists([key]) > 0

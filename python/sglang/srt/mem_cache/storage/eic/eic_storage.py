@@ -408,20 +408,28 @@ class EICStorage(HiCacheStorage):
     def batch_exists(
         self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
+        exist_mask = self.batch_exists_mask(keys, extra_info)
+        return next(
+            (i for i, exist in enumerate(exist_mask) if not exist), len(exist_mask)
+        )
+
+    def batch_exists_mask(
+        self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
+    ) -> List[bool]:
         if len(keys) == 0:
-            return 0
+            return []
+        page_count = len(keys)
         if self.use_zero_copy and not self.is_mla_model:
             keys = self._get_mha_zero_copy_keys(keys)
         exist_mask = self._batch_exists_impl(keys)
-        prefix_success = 0
-        for exist in exist_mask:
-            if exist:
-                prefix_success += 1
-            else:
-                break
         if not self.is_mla_model and self.use_zero_copy:
-            prefix_success = prefix_success // 2
-        return prefix_success
+            return [
+                2 * i + 1 < len(exist_mask)
+                and exist_mask[2 * i]
+                and exist_mask[2 * i + 1]
+                for i in range(page_count)
+            ]
+        return exist_mask
 
     def delete(self, key) -> None:
         eic_keys = self._get_eic_key([key])

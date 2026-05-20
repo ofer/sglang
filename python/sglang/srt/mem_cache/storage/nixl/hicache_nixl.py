@@ -1,7 +1,9 @@
+from __future__ import annotations
+
 import logging
 import time
 import uuid
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional, Union
 
 import torch
 
@@ -12,7 +14,9 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
     HiCacheStorageExtraInfo,
 )
-from sglang.srt.mem_cache.memory_pool_host import HostKVCache
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.memory_pool_host import HostKVCache
 from sglang.srt.mem_cache.mmap_allocator import alloc_mmap
 
 from .nixl_registry import NixlRegistry
@@ -334,26 +338,45 @@ class HiCacheNixl(HiCacheStorage):
         keys: List[str],
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> int:
+        exists_mask = self.batch_exists_mask(keys, extra_info)
+        return next(
+            (i for i, exists in enumerate(exists_mask) if not exists), len(exists_mask)
+        )
+
+    def batch_exists_mask(
+        self,
+        keys: List[str],
+        extra_info: Optional[HiCacheStorageExtraInfo] = None,
+    ) -> List[bool]:
         if self.is_zero_copy:
             key_list = self._get_key_list_from_meta(keys)
             # MLA model only has k buffer, no separate v buffer
             key_denominator = 1 if not self.is_mla_model else 2
         else:
             key_list = [self._get_suffixed_key(key) for key in keys]
-            key_denominator = 1
 
         tuples = [self._create_query_tuple(key) for key in key_list]
+
+        if not tuples:
+            return [False] * len(keys)
 
         query_res = self.agent.query_memory(
             tuples,
             self.backend_selector.backend_name,
             mem_type=self.backend_selector.mem_type,
         )
+        if query_res is None:
+            query_res = []
 
-        for i in range(len(query_res)):
-            if query_res[i] is None:
-                return i // key_denominator
-        return len(query_res) // key_denominator
+        def exists_at(index: int) -> bool:
+            return index < len(query_res) and query_res[index] is not None
+
+        if self.is_zero_copy and not self.is_mla_model:
+            return [
+                exists_at(2 * i) and exists_at(2 * i + 1)
+                for i in range(len(keys))
+            ]
+        return [exists_at(i) for i in range(len(keys))]
 
     # ------------------------------------------------------------------
     # batch_*_v1 implementation (zero-copy + non-zero-copy)

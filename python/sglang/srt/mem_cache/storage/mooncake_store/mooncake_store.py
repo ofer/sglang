@@ -983,6 +983,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
     def batch_exists(
         self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
     ) -> int:
+        exists_mask = self.batch_exists_mask(keys, extra_info)
+        return next(
+            (i for i, exists in enumerate(exists_mask) if not exists), len(exists_mask)
+        )
+
+    def batch_exists_mask(
+        self, keys, extra_info: Optional[HiCacheStorageExtraInfo] = None
+    ) -> List[bool]:
         # Apply extra_backend_tag prefix if available
         keys = self._tag_keys(keys)
 
@@ -1004,10 +1012,13 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 key_multiplier = 2
 
         exist_result = self._batch_exist(query_keys)
-        for i in range(len(query_keys)):
-            if exist_result[i] != 1:
-                return i // key_multiplier
-        return len(query_keys) // key_multiplier
+        return [
+            all(
+                j < len(exist_result) and exist_result[j] == 1
+                for j in range(i * key_multiplier, (i + 1) * key_multiplier)
+            )
+            for i in range(len(keys))
+        ]
 
     def close(self):
         # MooncakeDistributedStore will automatically call the destructor, so

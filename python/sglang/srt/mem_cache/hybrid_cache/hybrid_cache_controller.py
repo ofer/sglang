@@ -8,9 +8,8 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 import torch
 
 from sglang.srt.managers.cache_controller import CacheOperation as BaseCacheOperation
-from sglang.srt.managers.cache_controller import (
-    HiCacheAck,
-)
+from sglang.srt.managers.cache_controller import HiCacheAck
+from sglang.srt.managers.cache_controller import PrefixPageRange
 from sglang.srt.managers.cache_controller import (
     HiCacheController as BaseHiCacheController,
 )
@@ -126,6 +125,12 @@ class PrefetchOperation(StorageOperation):
         self._lock = threading.Lock()
         self._terminated_flag = False
         self.start_time = time.monotonic()
+        self.exists_mask: List[bool] = []
+        self.completed_mask: List[bool] = []
+        self.materialized_ranges: List[PrefixPageRange] = []
+        self.all_hash_values: List[str] = []
+        self.materialization_done = False
+        self.use_hole_transfer = False
         super().__init__(
             host_indices,
             token_ids,
@@ -139,6 +144,13 @@ class PrefetchOperation(StorageOperation):
             if self._terminated_flag:
                 return False
             self.completed_tokens += num_tokens
+            return True
+
+    def set_completed_tokens(self, num_tokens: int):
+        with self._lock:
+            if self._terminated_flag:
+                return False
+            self.completed_tokens = num_tokens
             return True
 
     def mark_terminate(self):
@@ -488,7 +500,11 @@ class HybridCacheController(BaseHiCacheController):
 
     def _page_transfer(self, operation):
         # Transfer extra pools
-        if operation.pool_transfers and not operation.is_terminated():
+        if (
+            operation.pool_transfers
+            and not operation.use_hole_transfer
+            and not operation.is_terminated()
+        ):
             self._resolve_sidecar_derived_pool_transfers(operation)
             results = self.storage_backend.batch_get_v2(operation.pool_transfers)
             operation.pool_storage_result.update_extra_pool_hit_pages(results)

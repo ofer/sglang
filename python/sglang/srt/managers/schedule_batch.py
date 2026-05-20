@@ -72,6 +72,7 @@ from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
+    HoleFillState,
     MatchPrefixParams,
     zero_match_result,
 )
@@ -777,6 +778,8 @@ class Req(ReqDllmMixin):
         self.host_hit_length = 0
         # Tokens loaded from storage backend (L3) during prefetch for this request
         self.storage_hit_length = 0
+        self.hole_fill_state: Optional[HoleFillState] = None
+        self.hole_fill_no_sample: bool = False
         # The node to lock until for swa radix tree lock ref
         self.swa_uuid_for_lock: Optional[int] = None
         # Whether the prefill-time SWA tree lock has been released early
@@ -1037,7 +1040,10 @@ class Req(ReqDllmMixin):
         if self.positional_embed_overrides is not None:
             token_ids_to_match = []
 
-        if tree_cache is not None:
+        hole_fill_state = getattr(self, "hole_fill_state", None)
+        if tree_cache is not None and (
+            hole_fill_state is None or not hole_fill_state.started
+        ):
             if cow_mamba is None:
                 cow_mamba = tree_cache.supports_mamba()
             match_result = tree_cache.match_prefix(
@@ -1088,6 +1094,55 @@ class Req(ReqDllmMixin):
                     self.multimodal_inputs.mrope_positions, len(self.output_ids)
                 )
             )
+
+        if getattr(self, "hole_fill_state", None) is not None:
+            if tree_cache is None:
+                self.hole_fill_state = None
+                self.hole_fill_no_sample = False
+                self.inflight_middle_chunks = 0
+                if hasattr(self, "_hole_fill_saved_logprob_start_len"):
+                    self.logprob_start_len = self._hole_fill_saved_logprob_start_len
+                    delattr(self, "_hole_fill_saved_logprob_start_len")
+                self.set_extend_input_len(len(self.fill_ids) - len(self.prefix_indices))
+                return
+            missing_range = self.hole_fill_state.first_missing_range()
+            if missing_range is None:
+                self.hole_fill_state = None
+                self.hole_fill_no_sample = False
+                self.inflight_middle_chunks = 0
+                if hasattr(self, "_hole_fill_saved_logprob_start_len"):
+                    self.logprob_start_len = self._hole_fill_saved_logprob_start_len
+                    delattr(self, "_hole_fill_saved_logprob_start_len")
+                self.host_hit_length = self.storage_hit_length
+                self.set_extend_input_len(len(self.fill_ids) - len(self.prefix_indices))
+                return
+            if missing_range is not None:
+                first_round = not self.hole_fill_state.started
+                self.hole_fill_state.started = True
+                if not hasattr(self, "_hole_fill_saved_logprob_start_len"):
+                    self._hole_fill_saved_logprob_start_len = self.logprob_start_len
+                self.hole_fill_no_sample = True
+                page_size = tree_cache.page_size
+                prefix_len = missing_range.start_page * page_size
+                extend_len = min(
+                    missing_range.page_count * page_size,
+                    self.hole_fill_state.original_prefix_token_len - prefix_len,
+                )
+                self.prefix_indices = self.prefix_indices[:prefix_len]
+                if first_round:
+                    self.cache_protected_len = len(self.prefix_indices)
+                self.fill_ids = self.fill_ids[: prefix_len + extend_len]
+                self.logprob_start_len = -1
+                self.extend_input_len = len(self.fill_ids) - len(self.prefix_indices)
+                self.extend_logprob_start_len = self.extend_input_len
+                self.host_hit_length = max(
+                    self.host_hit_length, len(self.prefix_indices)
+                )
+                if not first_round:
+                    self.inflight_middle_chunks += 1
+                self.kv_committed_freed = False
+                self.kv_overallocated_freed = False
+                return
 
         self.set_extend_input_len(len(self.fill_ids) - len(self.prefix_indices))
 
@@ -1271,6 +1326,11 @@ class Req(ReqDllmMixin):
         self.indexer_topk = None
         self.last_node = None
         self.cache_protected_len = 0
+        self.hole_fill_state = None
+        self.hole_fill_no_sample = False
+        if hasattr(self, "_hole_fill_saved_logprob_start_len"):
+            self.logprob_start_len = self._hole_fill_saved_logprob_start_len
+            delattr(self, "_hole_fill_saved_logprob_start_len")
         self.swa_uuid_for_lock = None
         self.swa_prefix_lock_released = False
         self.extend_input_len = 0
@@ -2622,6 +2682,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             prefill_stats=self.prefill_stats,
             fpm_start_time=self.fpm_start_time,
             forward_iter=self.forward_iter,
+            hicache_consumer_index=self.hicache_consumer_index,
         )
 
     def maybe_evict_swa(self):
